@@ -34,6 +34,39 @@ func main() {
 	log.Fatal(server.ListenAndServeTLS("", ""))
 }
 
+type gateway struct {
+	machines map[string]*machine
+}
+
+type machine struct {
+	report
+	queue time.Duration
+}
+
+type chat struct {
+	current *machine
+	files   map[*machine]state
+	answer  int
+}
+
+func (g *gateway) pickMachine(c *chat, prompt int) (*machine, time.Duration) {
+	var best *machine
+	var bestWork, bestTotal time.Duration
+	for _, m := range g.machines {
+		unread := prompt - min(c.files[m].Tokens, prompt-1)
+		seconds := float64(unread)/m.Read + float64(c.answer)/m.Write
+		work := time.Duration(seconds * float64(time.Second))
+		total := m.queue + work
+		if m == c.current {
+			total = total * 4 / 5 // dont hop for less than 20%
+		}
+		if best == nil || total < bestTotal {
+			best, bestWork, bestTotal = m, work, total
+		}
+	}
+	return best, bestWork
+}
+
 func secure(secret string) (*tls.Config, *http.Client, error) {
 	if len(secret) < 32 {
 		return nil, nil, errors.New("set CORTEXPLANE_SECRET first, openssl rand -hex 32 makes a good one")
@@ -78,4 +111,13 @@ func call(ctx context.Context, client *http.Client, url, key string, in, out any
 		return fmt.Errorf("%s: %s", resp.Status, message)
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+type state struct {
+	Tokens int
+}
+
+type report struct {
+	Name, Listen, Group    string
+	Read, Write, TokenSize float64
 }
