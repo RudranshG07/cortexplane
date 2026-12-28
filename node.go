@@ -76,7 +76,12 @@ func runNode(server *http.Server, client *http.Client, join, name, model, port s
 	go func() { llama.Wait(); stop() }()
 
 	n.warmUp(ctx)
-	<-ctx.Done()
+	for ctx.Err() == nil {
+		if err := call(ctx, client, "https://"+join, "", n.about.Load(), new(any)); err != nil {
+			log.Printf("gateway: %v", err)
+		}
+		time.Sleep(time.Second)
+	}
 	return errors.New("node or llama-server stopped")
 }
 

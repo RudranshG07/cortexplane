@@ -14,9 +14,11 @@ import (
 	"io"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -38,23 +40,64 @@ func main() {
 		log.Fatal(runNode(server, client, *join, *name, *model, *port, flag.Args()))
 	}
 
+	g := &gateway{client: client, machines: map[string]*machine{}}
+	server.Handler = http.HandlerFunc(g.heartbeat)
 	log.Printf("agents: http://127.0.0.1:%s/v1, nodes: %s", *port, *listen)
 	log.Fatal(server.ListenAndServeTLS("", ""))
 }
 
 type gateway struct {
+	client   *http.Client
+	mu       sync.Mutex
 	machines map[string]*machine
 }
 
 type machine struct {
 	report
-	queue time.Duration
+	addr    string
+	queue   time.Duration
+	silence *time.Timer
+	ctx     context.Context
+	cancel  context.CancelFunc
 }
 
 type chat struct {
 	current *machine
 	files   map[*machine]state
 	answer  int
+}
+
+func (g *gateway) heartbeat(w http.ResponseWriter, r *http.Request) {
+	var about report
+	json.NewDecoder(r.Body).Decode(&about)
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	_, port, _ := net.SplitHostPort(about.Listen)
+	addr := net.JoinHostPort(host, port)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	m := g.machines[addr]
+	if m == nil {
+		log.Printf("%s joined, reads %.0f and writes %.0f tokens/s", about.Name, about.Read, about.Write)
+		m = &machine{addr: addr}
+		m.ctx, m.cancel = context.WithCancel(context.Background())
+		m.silence = time.AfterFunc(time.Minute, func() {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			g.drop(m, "it went silent")
+		})
+		g.machines[addr] = m
+	}
+	m.report = about
+	m.silence.Reset(3 * time.Second)
+	fmt.Fprint(w, "{}")
+}
+
+func (g *gateway) drop(m *machine, why string) {
+	if g.machines[m.addr] == m {
+		log.Printf("*** lost %s: %s", m.Name, why)
+		delete(g.machines, m.addr)
+		m.cancel()
+	}
 }
 
 func (g *gateway) pickMachine(c *chat, prompt int) (*machine, time.Duration) {
