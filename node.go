@@ -1,0 +1,139 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+type state struct {
+	Chat, SHA256 string // llama.cpp crashes on a broken file
+	Tokens       int
+}
+
+type report struct {
+	Name, Listen, Group    string
+	Read, Write, TokenSize float64
+}
+
+type request struct {
+	Body  []byte
+	State state
+}
+
+type reply struct {
+	Action               string
+	Status, Cached, Read int
+	Body                 []byte
+	State                state
+}
+
+type node struct {
+	llama, key, dir string
+	client          *http.Client
+	about           atomic.Pointer[report]
+	mu              sync.Mutex
+}
+
+func runNode(server *http.Server, client *http.Client, join, name, model, port string, args []string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	_, sum, err := checksum(model)
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "cortexplane-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	version, _ := exec.Command("llama-server", "--version").CombinedOutput()
+	build, _, _ := strings.Cut(string(version), "\n")
+	n := &node{llama: "http://127.0.0.1:" + port, key: rand.Text(), dir: dir, client: client}
+	n.about.Store(&report{Name: name, Listen: server.Addr, Group: sum + build})
+	args = append([]string{"-m", model, "--host", "127.0.0.1", "--port", port, "--slot-save-path", dir,
+		"-np", "1", "-cram", "0", "--no-webui"}, args...)
+	llama := exec.Command("llama-server", args...)
+	llama.Env = append(os.Environ(), "LLAMA_API_KEY="+n.key)
+	if err := llama.Start(); err != nil {
+		return err
+	}
+	defer llama.Process.Kill()
+	go func() { llama.Wait(); stop() }()
+
+	n.warmUp(ctx)
+	<-ctx.Done()
+	return errors.New("node or llama-server stopped")
+}
+
+func (n *node) warmUp(ctx context.Context) {
+	text := strings.Repeat("blue seven river ", 70)
+	body := `{"max_tokens":24,"ignore_eos":true,"messages":[{"role":"user","content":"` + text + `"}]}`
+	for ctx.Err() == nil {
+		out, _ := n.run(ctx, request{Body: []byte(body)})
+		if out.Status == http.StatusOK {
+			return
+		}
+		log.Printf("waiting for llama-server %s", out.Body)
+		time.Sleep(time.Second)
+	}
+}
+
+func (n *node) run(ctx context.Context, step request) (reply, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := reply{}
+	body := map[string]any{}
+	json.Unmarshal(step.Body, &body)
+	body["id_slot"] = 0
+	body["cache_prompt"] = true
+	body["stream"] = false
+	resp, err := post(ctx, http.DefaultClient, n.llama+"/v1/chat/completions", n.key, body)
+	if err != nil {
+		return out, err
+	}
+	defer resp.Body.Close()
+	out.Status = resp.StatusCode
+	out.Body, err = io.ReadAll(resp.Body)
+	if err != nil || out.Status != http.StatusOK {
+		return out, err
+	}
+	var answer struct{ Timings map[string]float64 }
+	json.Unmarshal(out.Body, &answer)
+	timings := answer.Timings
+	written := int(timings["predicted_n"])
+	out.Cached, out.Read = int(timings["cache_n"]), int(timings["prompt_n"])
+	out.State = state{Chat: step.State.Chat, Tokens: out.Cached + out.Read + written}
+	about := *n.about.Load()
+	if written > 1 && out.Read >= 64 {
+		about.Read = 1000 * timings["prompt_n"] / timings["prompt_ms"]
+		about.Write = 1000 * timings["predicted_n"] / timings["predicted_ms"]
+	}
+	n.about.Store(&about)
+	return out, nil
+}
+
+func checksum(path string) (int64, string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, "", err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	size, err := io.Copy(hash, file)
+	return size, fmt.Sprintf("%x", hash.Sum(nil)), err
+}

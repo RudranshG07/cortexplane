@@ -21,15 +21,23 @@ import (
 )
 
 func main() {
+	hostname, _ := os.Hostname()
 	listen := flag.String("listen", ":7070", "address for the other machines")
 	port := flag.String("port", "8080", "local port for agents, or for llama-server on a node")
+	join := flag.String("join", "", "gateway to join as a node, like 192.168.1.10:7070")
+	name := flag.String("name", hostname, "name of this node")
+	model := flag.String("model", "", "model file, the same on every node")
 	flag.Parse()
 
-	config, _, err := secure(os.Getenv("CORTEXPLANE_SECRET"))
+	config, client, err := secure(os.Getenv("CORTEXPLANE_SECRET"))
 	if err != nil {
 		log.Fatal(err)
 	}
 	server := &http.Server{Addr: *listen, TLSConfig: config, ErrorLog: log.New(io.Discard, "", 0)}
+	if *join != "" {
+		log.Fatal(runNode(server, client, *join, *name, *model, *port, flag.Args()))
+	}
+
 	log.Printf("agents: http://127.0.0.1:%s/v1, nodes: %s", *port, *listen)
 	log.Fatal(server.ListenAndServeTLS("", ""))
 }
@@ -111,13 +119,4 @@ func call(ctx context.Context, client *http.Client, url, key string, in, out any
 		return fmt.Errorf("%s: %s", resp.Status, message)
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
-}
-
-type state struct {
-	Tokens int
-}
-
-type report struct {
-	Name, Listen, Group    string
-	Read, Write, TokenSize float64
 }
