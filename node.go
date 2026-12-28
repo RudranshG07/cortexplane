@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,7 @@ type node struct {
 	client          *http.Client
 	about           atomic.Pointer[report]
 	mu              sync.Mutex
+	loaded          state
 }
 
 func runNode(server *http.Server, client *http.Client, join, name, model, port string, args []string) error {
@@ -101,7 +103,8 @@ func (n *node) warmUp(ctx context.Context) {
 func (n *node) run(ctx context.Context, step request) (reply, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	out := reply{}
+	out := reply{Action: n.load(ctx, step.State)}
+	n.loaded = state{}
 	body := map[string]any{}
 	json.Unmarshal(step.Body, &body)
 	body["id_slot"] = 0
@@ -124,12 +127,56 @@ func (n *node) run(ctx context.Context, step request) (reply, error) {
 	out.Cached, out.Read = int(timings["cache_n"]), int(timings["prompt_n"])
 	out.State = state{Chat: step.State.Chat, Tokens: out.Cached + out.Read + written}
 	about := *n.about.Load()
+	size, err := n.save(ctx, &out.State)
+	if err != nil {
+		log.Printf("state not saved: %v", err)
+	} else {
+		about.TokenSize = float64(size) / float64(out.State.Tokens)
+	}
+	n.loaded = out.State
 	if written > 1 && out.Read >= 64 {
 		about.Read = 1000 * timings["prompt_n"] / timings["prompt_ms"]
 		about.Write = 1000 * timings["predicted_n"] / timings["predicted_ms"]
 	}
 	n.about.Store(&about)
 	return out, nil
+}
+
+func (n *node) load(ctx context.Context, want state) string {
+	if want == n.loaded {
+		return "wait"
+	}
+	_, sum, err := checksum(n.path(want.Chat))
+	if err != nil || sum != want.SHA256 || n.slot(ctx, "restore", want.Chat) != nil {
+		return "rebuild"
+	}
+	return "load"
+}
+
+func (n *node) save(ctx context.Context, s *state) (int64, error) {
+	temp := rand.Text()
+	defer os.Remove(n.path(temp))
+	if err := n.slot(ctx, "save", temp); err != nil {
+		return 0, err
+	}
+	size, sum, err := checksum(n.path(temp))
+	if err != nil {
+		return 0, err
+	}
+	if err := os.Rename(n.path(temp), n.path(s.Chat)); err != nil {
+		return 0, err
+	}
+	s.SHA256 = sum
+	return size, nil
+}
+
+func (n *node) slot(ctx context.Context, action, name string) error {
+	file := map[string]string{"filename": filepath.Base(n.path(name))}
+	return call(ctx, http.DefaultClient, n.llama+"/slots/0?action="+action, n.key, file, new(any))
+}
+
+func (n *node) path(name string) string {
+	return filepath.Join(n.dir, filepath.Base(name)+".state")
 }
 
 func checksum(path string) (int64, string, error) {
