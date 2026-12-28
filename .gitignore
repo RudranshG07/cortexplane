@@ -1,0 +1,5 @@
+/cortexplane
+*.gguf
+*.state
+*.log
+.DS_Store
