@@ -1,18 +1,22 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"math/big"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -51,4 +55,27 @@ func secure(secret string) (*tls.Config, *http.Client, error) {
 		ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: trusted,
 	}
 	return config, &http.Client{Transport: &http.Transport{TLSClientConfig: config.Clone()}}, nil
+}
+
+func post(ctx context.Context, client *http.Client, url, key string, in any) (*http.Response, error) {
+	body, _ := json.Marshal(in)
+	req, err := http.NewRequestWithContext(ctx, "POST", url, strings.NewReader(string(body)))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	return client.Do(req)
+}
+
+func call(ctx context.Context, client *http.Client, url, key string, in, out any) error {
+	resp, err := post(ctx, client, url, key, in)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		message, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("%s: %s", resp.Status, message)
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
 }
