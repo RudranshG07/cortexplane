@@ -41,7 +41,7 @@ func main() {
 		log.Fatal(runNode(server, client, *join, *name, *model, *port, flag.Args()))
 	}
 
-	g := &gateway{client: client, machines: map[string]*machine{}}
+	g := &gateway{client: client, machines: map[string]*machine{}, speeds: map[link]float64{}}
 	server.Handler = http.HandlerFunc(g.heartbeat)
 	go func() { log.Fatal(server.ListenAndServeTLS("", "")) }()
 	log.Printf("agents: http://127.0.0.1:%s/v1, nodes: %s", *port, *listen)
@@ -52,8 +52,11 @@ type gateway struct {
 	client   *http.Client
 	mu       sync.Mutex
 	machines map[string]*machine
+	speeds   map[link]float64
 	chats    []*chat // quietest first
 }
+
+type link struct{ from, to *machine }
 
 type machine struct {
 	report
@@ -191,6 +194,11 @@ func (g *gateway) run(ctx context.Context, body []byte, in chatRequest) (reply, 
 		c.files[m] = out.State
 		c.bytes, c.tokens = len(body), out.State.Tokens
 		c.answer = c.tokens - out.Cached - out.Read
+		for _, other := range g.machines {
+			if g.worthCopying(m, other) {
+				go g.copy(c, m, other, out.State)
+			}
+		}
 		return out, nil
 	}
 	return reply{Status: http.StatusServiceUnavailable}, errors.New("no machine could run this")
@@ -209,6 +217,28 @@ func (g *gateway) send(ctx context.Context, m *machine, c *chat, body []byte, wo
 	g.mu.Lock()
 	m.queue -= work
 	return out, err
+}
+
+func (g *gateway) worthCopying(from, to *machine) bool {
+	speed, known := g.speeds[link{from, to}]
+	breakEven := to.Read * from.TokenSize
+	return from != to && from.Group == to.Group && (!known || speed > breakEven)
+}
+
+func (g *gateway) copy(c *chat, from, to *machine, file state) {
+	start := time.Now()
+	err := call(to.ctx, g.client, "https://"+to.addr+"/copy", "", request{State: file, From: from.addr}, new(state))
+	took := time.Since(start).Seconds()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err != nil {
+		log.Printf("no copy from %s to %s: %v", from.Name, to.Name, err)
+		return
+	}
+	speed := float64(file.Tokens) * from.TokenSize / took
+	g.speeds[link{from, to}] = speed
+	c.files[to] = file
+	log.Printf("%s: copied from %s to %s at %.0f MB/s", c.id, from.Name, to.Name, speed/1e6)
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {

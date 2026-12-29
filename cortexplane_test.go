@@ -20,3 +20,13 @@ func TestPickMachine(t *testing.T) {
 	check(4500*time.Millisecond, slow)
 	check(7*time.Second, fast)
 }
+
+func TestWorthCopying(t *testing.T) {
+	from := &machine{report: report{TokenSize: 28.7e3}}
+	slow := &machine{report: report{Read: 75}}
+	fast := &machine{report: report{Read: 850}}
+	g := &gateway{speeds: map[link]float64{{from, slow}: 2.5e6, {from, fast}: 2.5e6}}
+	if !g.worthCopying(from, slow) || g.worthCopying(from, fast) {
+		t.Error("over the internet, only the slow machine should get a copy")
+	}
+}

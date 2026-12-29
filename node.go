@@ -34,6 +34,7 @@ type report struct {
 type request struct {
 	Body  []byte
 	State state
+	From  string
 }
 
 type reply struct {
@@ -105,6 +106,8 @@ func (n *node) warmUp(ctx context.Context) {
 func (n *node) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/run", handle(n.run))
+	mux.HandleFunc("/copy", handle(n.copy))
+	mux.Handle("/state/", http.StripPrefix("/state/", http.FileServer(http.Dir(n.dir))))
 	return mux
 }
 
@@ -209,4 +212,23 @@ func checksum(path string) (int64, string, error) {
 	hash := sha256.New()
 	size, err := io.Copy(hash, file)
 	return size, fmt.Sprintf("%x", hash.Sum(nil)), err
+}
+
+func (n *node) copy(ctx context.Context, in request) (state, error) {
+	resp, err := post(ctx, n.client, "https://"+in.From+"/state/"+in.State.Chat+".state", "", nil)
+	if err != nil {
+		return state{}, err
+	}
+	defer resp.Body.Close()
+	file, err := os.CreateTemp(n.dir, "")
+	if err != nil {
+		return state{}, err
+	}
+	defer os.Remove(file.Name())
+	io.Copy(file, resp.Body)
+	file.Close()
+	if _, sum, _ := checksum(file.Name()); sum != in.State.SHA256 {
+		return state{}, errors.New("the copy is broken")
+	}
+	return in.State, os.Rename(file.Name(), n.path(in.State.Chat))
 }
