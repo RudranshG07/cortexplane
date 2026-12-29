@@ -254,8 +254,29 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out.Body, _ = json.Marshal(map[string]any{"error": map[string]string{"message": err.Error()}})
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if in.Stream && out.Status == http.StatusOK {
+		w.Header().Set("Content-Type", "text/event-stream")
+		out.Body = toStream(out.Body)
+	}
 	w.WriteHeader(out.Status)
 	w.Write(out.Body)
+}
+
+func toStream(body []byte) []byte {
+	var answer map[string]any
+	json.Unmarshal(body, &answer)
+	answer["object"] = "chat.completion.chunk"
+	for _, item := range answer["choices"].([]any) {
+		choice := item.(map[string]any)
+		message := choice["message"].(map[string]any)
+		calls, _ := message["tool_calls"].([]any)
+		for i, call := range calls {
+			call.(map[string]any)["index"] = i
+		}
+		choice["delta"] = message
+	}
+	chunk, _ := json.Marshal(answer)
+	return fmt.Appendf(nil, "data: %s\n\ndata: [DONE]\n\n", chunk)
 }
 
 func secure(secret string) (*tls.Config, *http.Client, error) {
