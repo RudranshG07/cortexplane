@@ -78,6 +78,8 @@ func runNode(server *http.Server, client *http.Client, join, name, model, port s
 	go func() { llama.Wait(); stop() }()
 
 	n.warmUp(ctx)
+	server.Handler = n.handler()
+	go func() { log.Print(server.ListenAndServeTLS("", "")); stop() }()
 	for ctx.Err() == nil {
 		if err := call(ctx, client, "https://"+join, "", n.about.Load(), new(any)); err != nil {
 			log.Printf("gateway: %v", err)
@@ -97,6 +99,25 @@ func (n *node) warmUp(ctx context.Context) {
 		}
 		log.Printf("waiting for llama-server %s", out.Body)
 		time.Sleep(time.Second)
+	}
+}
+
+func (n *node) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/run", handle(n.run))
+	return mux
+}
+
+func handle[T any](do func(context.Context, request) (T, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in request
+		json.NewDecoder(r.Body).Decode(&in)
+		out, err := do(r.Context(), in)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		json.NewEncoder(w).Encode(out)
 	}
 }
 

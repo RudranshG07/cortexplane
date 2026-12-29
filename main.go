@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -42,14 +43,16 @@ func main() {
 
 	g := &gateway{client: client, machines: map[string]*machine{}}
 	server.Handler = http.HandlerFunc(g.heartbeat)
+	go func() { log.Fatal(server.ListenAndServeTLS("", "")) }()
 	log.Printf("agents: http://127.0.0.1:%s/v1, nodes: %s", *port, *listen)
-	log.Fatal(server.ListenAndServeTLS("", ""))
+	log.Fatal(http.ListenAndServe("127.0.0.1:"+*port, g))
 }
 
 type gateway struct {
 	client   *http.Client
 	mu       sync.Mutex
 	machines map[string]*machine
+	chats    []*chat // quietest first
 }
 
 type machine struct {
@@ -62,9 +65,17 @@ type machine struct {
 }
 
 type chat struct {
-	current *machine
-	files   map[*machine]state
-	answer  int
+	id, key               string
+	busy                  bool
+	current               *machine
+	files                 map[*machine]state
+	tokens, bytes, answer int
+}
+
+type chatRequest struct {
+	Messages []json.RawMessage
+	Tools    json.RawMessage
+	Stream   bool
 }
 
 func (g *gateway) heartbeat(w http.ResponseWriter, r *http.Request) {
@@ -116,6 +127,105 @@ func (g *gateway) pickMachine(c *chat, prompt int) (*machine, time.Duration) {
 		}
 	}
 	return best, bestWork
+}
+
+func (g *gateway) findChat(in chatRequest) (*chat, string) {
+	var found *chat
+	var key string
+	hash := sha256.New()
+	hash.Write(in.Tools)
+	for _, message := range in.Messages {
+		hash.Write(message)
+		key = string(hash.Sum(nil))
+		for _, c := range g.chats {
+			if c.key == key && !c.busy {
+				found = c
+			}
+		}
+	}
+	if found == nil {
+		found = g.newChat()
+	}
+	return found, key
+}
+
+func (g *gateway) newChat() *chat {
+	c := &chat{id: fmt.Sprint("chat-", len(g.chats)+1), answer: 200, files: map[*machine]state{}}
+	quiet := slices.IndexFunc(g.chats, func(old *chat) bool { return !old.busy })
+	if len(g.chats) >= 50 && quiet >= 0 {
+		c.id = g.chats[quiet].id
+		g.chats = slices.Delete(g.chats, quiet, quiet+1)
+	}
+	g.chats = append(g.chats, c)
+	return c
+}
+
+func (g *gateway) release(c *chat) {
+	c.busy = false
+	i := slices.Index(g.chats, c)
+	g.chats = append(slices.Delete(g.chats, i, i+1), c)
+}
+
+func (g *gateway) run(ctx context.Context, body []byte, in chatRequest) (reply, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c, key := g.findChat(in)
+	c.busy = true
+	defer g.release(c)
+
+	prompt := c.tokens + max(1, (len(body)-c.bytes)*2/7)
+	for try := 0; try < 3 && len(g.machines) > 0; try++ {
+		m, work := g.pickMachine(c, prompt)
+		start := time.Now()
+		out, err := g.send(ctx, m, c, body, work)
+		if err != nil && ctx.Err() == nil {
+			g.drop(m, err.Error())
+			continue
+		}
+		if out.State.SHA256 == "" { // not saved, keep the old files
+			return out, err
+		}
+		log.Printf("%s: %s on %s took %.1fs, guessed %.1fs, read %d of %d tokens", c.id, out.Action, m.Name,
+			time.Since(start).Seconds(), work.Seconds(), out.Read, out.Read+out.Cached)
+		c.key, c.current = key, m
+		c.files[m] = out.State
+		c.bytes, c.tokens = len(body), out.State.Tokens
+		c.answer = c.tokens - out.Cached - out.Read
+		return out, nil
+	}
+	return reply{Status: http.StatusServiceUnavailable}, errors.New("no machine could run this")
+}
+
+func (g *gateway) send(ctx context.Context, m *machine, c *chat, body []byte, work time.Duration) (reply, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	context.AfterFunc(m.ctx, cancel)
+	step := request{Body: body, State: c.files[m]}
+	step.State.Chat = c.id
+	out := reply{Status: http.StatusServiceUnavailable}
+	m.queue += work
+	g.mu.Unlock() // the caller locked it
+	err := call(ctx, g.client, "https://"+m.addr+"/run", "", step, &out)
+	g.mu.Lock()
+	m.queue -= work
+	return out, err
+}
+
+func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var in chatRequest
+	body, _ := io.ReadAll(r.Body)
+	json.Unmarshal(body, &in)
+	fromBrowser := r.Header.Get("Origin") != ""
+	out, err := reply{Status: http.StatusBadRequest}, errors.New("expected a chat request")
+	if len(in.Messages) > 0 && !fromBrowser {
+		out, err = g.run(r.Context(), body, in)
+	}
+	if err != nil {
+		out.Body, _ = json.Marshal(map[string]any{"error": map[string]string{"message": err.Error()}})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(out.Status)
+	w.Write(out.Body)
 }
 
 func secure(secret string) (*tls.Config, *http.Client, error) {
